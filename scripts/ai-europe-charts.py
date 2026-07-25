@@ -160,14 +160,14 @@ def figure_3_vc_allocation():
     ax.set_xticklabels(regions)
     ax.set_ylabel("Share of AI venture allocation (%)")
     ax.set_ylim(0, 110)
-    ax.set_title("Illustrative VC mix: total funding ≠ frontier funding", fontsize=13, pad=12)
+    ax.set_title("Illustrative VC mix by regional AI dealflow", fontsize=13, pad=12)
     ax.legend(frameon=False, loc="upper center", ncol=3, fontsize=8.5, bbox_to_anchor=(0.5, -0.08))
     ax.text(
         0.01,
         0.02,
-        "Illustrative mix of AI VC by layer · EU can look fine on totals and still miss frontier",
+        "Illustrative · money into each region’s AI dealflow (not VC HQ location) · EU can look fine on totals and still miss frontier",
         transform=ax.transAxes,
-        fontsize=7.5,
+        fontsize=7.2,
         color=MUTED,
     )
 
