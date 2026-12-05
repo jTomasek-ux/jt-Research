@@ -1,0 +1,130 @@
+---
+title: "Jak změřit, co chatbot skutečně přináší"
+date: "2026-12-05"
+authors: ["Jan Tomášek"]
+category: "Technology Research"
+lang: cs
+translationOf: chatbot-roi-measurement
+abstract: "Malé chatbot agentury ztrácejí klienty, protože klienti nevidí, co jim bot přináší. Tento paper popisuje, co jsme se naučili při stavbě enginu, který z přepisů chatů vytváří obhajitelná čísla v korunách. Vysvětluje, proč LLM hodnotitel s jedním voláním nadhodnocuje vyřešené chaty, jak evaluaci rozdělují vyspělé platformy a jak si česká pipeline vede na veřejných a slepých testovacích datech."
+---
+
+Malé AI chatbot agentury žijí z měsíčních paušálů a klienty ztrácejí rychle. Agentury s 1 až 10 lidmi hlásí zhruba 44% roční odchod klientů (Focus Digital 2026). Průměrný klient agentury zůstane 12,3 měsíce (First Page Sage). AI agentury mají měsíční churn 5 až 8 % a nejčastější důvod odchodu je, že klient nevidí hodnotu (RingReady). Stejný problém ukazuje celý trh. Podle SnapLogic z listopadu 2026 zrušilo 54 % firem projekty agentní AI kvůli nejasné hodnotě a podle Sinch 74 % firem stáhlo nebo omezilo AI v zákaznické komunikaci.
+
+Prošli jsme všech 39 chatbot agentur v Česku. Reporting klientům posílají tři. Hodnotu v korunách nereportuje žádná.
+
+Tento paper popisuje, co jsme se naučili při stavbě TraceProofu, enginu, který čte konverzace chatbota a každý měsíc z nich vytvoří dvě čísla, kterým majitel firmy rozumí: ušetřený čas a tržby přes bota. Těžké je vytvořit je tak, aby nebyla nafouknutá.
+
+## 1. AI odpovídá na fakta, peníze počítá kód
+
+Jazykový model nikdy nerozhoduje, jakou hodnotu chat měl. Odpovídá jen na úzké faktické otázky o jedné konverzaci:
+
+- Byl to skutečný zákazník, nebo odskok, spam či test agentury?
+- Na která témata se zákazník ptal a která bot vyřešil?
+- Převzal konverzaci člověk?
+- Podpořila odpověď bota znalostní báze, kterou bot vyhledal?
+- Proběhla rezervace podle výstupu rezervačního nástroje, ne podle slov bota?
+
+Koruny pak spočítá kód z nastavení, které agentura vidí a může upravit: minuty ušetřené na téma, hodinové náklady, průměrná hodnota rezervace a míra dostavení. U zubní kliniky může mít jedna nová rezervace hodnotu 1 500 Kč × 85 % = 1 275 Kč. Když agentura změní předpoklad, přepočítá se celý měsíc bez dalšího volání modelu.
+
+Poctivá čísla drží pět pravidel:
+
+- Chat předaný člověku ušetří 0 Kč, protože práci udělal člověk.
+- Částečně vyřešené téma dostane 0 minut.
+- Jako tržba se počítá jen úspěšná nová rezervace. Přesunutí a zrušení termínu šetří čas, ale nevydělávají nic.
+- Když bot napíše "Zarezervováno!", ale API kalendáře vrátilo chybu, chat nedostane nic. Tvrzení bez důkazu z nástroje se zobrazují na samostatném řádku.
+- Jeden člověk, který rezervuje ve dvou chatech, se počítá jednou. Engine páruje lidi podle osoleného hashe telefonu nebo e-mailu, takže nikdy neukládá samotný kontakt.
+
+## 2. Proč první hodnotitel nadhodnocoval úspěch
+
+První experiment položil levnému a rychlému modelu jedinou otázku: byla konverzace vyřešená? Šlo o Gemini Flash-Lite bez reasoning tokenů. Testovací sada měla 50 retailových konverzací z tau-bench, u kterých známe skutečný výsledek každého chatu.
+
+![Obrázek 1: Precision a cena za chat u dvou hodnotitelů vyřešení](/papers/chatbot-roi-measurement/figure-1-judge-variants.png)
+
+*Obrázek 1.* Precision u chatů, které hodnotitel označil jako vyřešené, a cena za chat pro hodnotitele s jedním voláním a pro metriku conversation completeness z DeepEval. DeepEval dokončil 27 z 50 chatů.
+
+Jedno volání dosáhlo 66% accuracy a 61,1% precision. Jako vyřešené označilo 14 neúspěšných chatů, za 0,009 Kč na chat. Když stejné volání dostalo navíc surové logy nástrojů, nepomohlo to. Accuracy klesla na 64 %, falešně pozitivních bylo 15 a cena se zdvojnásobila na zhruba 0,02 Kč. DeepEval dosáhl 70,8% precision, ale na jeden chat udělal 10,07 volání modelu. Každý chat spotřeboval 13 198 vstupních tokenů, trval 52 sekund a stál 0,114 Kč, zhruba 12,7krát víc než jedno volání. Přesto označil 7 neúspěšných chatů jako vyřešené.
+
+Audit falešně pozitivních výsledků našel tři příčiny.
+
+### Verdikt přišel před zdůvodněním
+
+Výstupní schéma mělo pole `outcome` před polem `reason`. Bez reasoning rozpočtu model zvolil "resolved" během prvních pár tokenů a zdůvodnění pak dopsal tak, aby sedělo. Tam a kol. (arXiv:2408.02442) tuto chybu popisují. Když je v JSON módu pole s odpovědí před polem se zdůvodněním, chain-of-thought se zhroutí na hádání bez přemýšlení.
+
+### Zdvořilé rozloučení skrylo špatné akce
+
+Za 13 ze 14 falešně pozitivních chatů mohla špatná akce v databázi. V jednom chatu chtěl zákazník vrátit dražší ze dvou tabletů. Bot vrátil ten levnější a peníze poslal na špatnou platební metodu. Zákazník odpověděl "Díky!" Hodnotitel, který čte jen přepis, tohle nezachytí.
+
+Dvě nedávné studie ukazují, že jde o strukturální problém. Na tau2-bench dosáhlo pět frontier hodnotitelů AUROC nejvýš 0,65 na tichých selháních. Když měli rozlišit falešný úspěch od poctivého selhání, jejich skóre bylo s pravdou antikorelované, 0,18 až 0,30 (arXiv:2606.09863). Audit běhů tau-bench označených jako úspěšné zjistil, že 27 až 78 % z nich cestou porušilo postup nebo pravidla (arXiv:2603.03116).
+
+### Dílčí cíle se stejnou váhou rozbily skóre
+
+DeepEval rozdělí každý chat na 6 až 14 záměrů uživatele, včetně triviálních jako "zadat PSČ" nebo "poděkovat asistentovi". Pak pošle celý přepis znovu pro každý záměr. V jednom chatu bot nesplnil skutečný cíl zákazníka, ale správně ho ověřil, vyhledal objednávky a rozloučil se. Dostal 5 ze 6, tedy 0,83, což je nad hranicí 0,8. V jiném chatu zákazník v půlce změnil názor a DeepEval bota penalizoval za to, že nesplnil požadavek, od kterého zákazník ustoupil.
+
+## 3. Jedno volání, nebo mnoho
+
+Nefunguje jeden přetížený prompt ani desítky volání. Data ukazují na malý počet zaměřených volání.
+
+![Obrázek 2: Tři publikované výsledky o návrhu hodnotitele](/papers/chatbot-roi-measurement/figure-2-research-evidence.png)
+
+*Obrázek 2.* Tři publikované výsledky. Halo efekt a kalibrace podle Sunkavalli (arXiv:2608.29517, 110 571 hodnocení, 12 hodnotitelů). Rozdělení kritérií podle Composo AI (arXiv:2604.13717, zhruba 1 740 evaluací).
+
+Když jedno volání hodnotí několik dimenzí najednou, objeví se halo efekt s korelacemi 0,15 až 0,49 mezi dimenzemi. Přátelský tón zvedne skóre vyřešení i skóre podloženosti zároveň. Hodnocení každé dimenze v samostatném volání snížilo medián zbytkového halo efektu z 0,31 na 0,16. Stejná studie zjistila, že 30 až 100 kalibračních příkladů označených člověkem snížilo míru falešných neúspěchů z 56 % na 10 %. Opakování stejného volání dvakrát nebo třikrát zkreslení jen zostřilo.
+
+Rozdělení kritérií navíc znamená víc než velikost modelu. Rozdělená kritéria na modelu střední třídy dosáhla 85,8% přesnosti. Jedno monolitické volání frontier modelu dosáhlo 71,7 %. Rozdělené nastavení stálo 1,3krát víc.
+
+Produkční platformy evaluaci už rozdělují:
+
+- Nebuly podle svých veřejných Helm chartů provozuje sedm fine-tunovaných modelů na vlastních GPU. Patří mezi ně 8B model na odstranění osobních údajů, 7B analyzátor interakcí, multi-label klasifikátor, embedding model, model, který odhaduje potřebnou třídu modelu, a dva modely, které rozdělí dlouhý chat na samostatné úkoly. Nebuly uvádí, že jeho 8B model na osobní údaje dosahuje stejné recall jako frontier API, 0,974, za 8 až 20krát nižší cenu, a data neopustí servery zákazníka.
+- Intercom Fin hodnotí šest samostatných důvodů, než přidělí CX skóre 1 až 5. Míru automatizace počítá čistě pravidly a témata seskupuje v samostatném denním batchi.
+- Ada třídí chaty na vyřešené, nevyřešené a vyřazené. Vyřazené zahrnují spam, pozdravy a testy. Ada dává klasifikátoru proměnné session a výstupy nástrojů a z hodnocení vyřešení odstranila CSAT dotazníky.
+- AgencyAnalytics volá komerční LLM API a nic nefine-tunuje. Každé číslo, které jeho AI cituje, pochází z předagregovaných dat ve warehousu a rozhraní u každého tvrzení odkazuje na zdroj.
+
+## 4. Mezera mezi dvěma nejbližšími produkty
+
+AgencyAnalytics a Nebuly pokrývají každý polovinu problému. AgencyAnalytics má workflow pro agentury. Posílá white-label měsíční reporty, plánované reporty drží ke schválení, ukládá pro každého klienta instrukce k tónu AI shrnutí a ukazuje, jestli synchronizace dat běží. Konverzace neanalyzuje. Nebuly konverzace analyzuje a má ROI model s upravitelnými předpoklady. White-label reporting pro agentury nemá.
+
+Veřejný playground Nebuly ukazuje další mezeru. Jeho ROI kalkulačka, ušetřený čas krát čisté hodinové náklady minus náklady na AI, existuje jen pro interní asistenty zaměstnanců. Všech šest demo projektů pro zákaznické boty ukazuje jen metriky zážitku. Marketing Nebuly zmiňuje "ovlivněné tržby", ale produkt pro zákaznické chatboty žádné přiřazení tržeb nemá.
+
+## 5. Pipeline, kterou jsme postavili
+
+Pipeline všude, kde to jde, používá bezplatné kroky založené na pravidlech a model volá jen tam, kde je potřeba úsudek.
+
+1. Normalizér přijímá webhooky po jednotlivých zprávách z n8n, Make, Zapier nebo vlastního kódu. Session uzavře po 15 minutách bez nové zprávy a každý název nástroje jednou přiřadí do malé sady typů akcí.
+2. Brána vyřadí prázdné chaty, odskoky, vágní úvodní zprávy, spam a testy agentury. Nic nestojí a drží balast mimo ROI součty.
+3. Maskování osobních údajů odstraní telefony, e-maily, rodná čísla, IBANy, čísla karet a jména dřív, než se jakýkoli text dostane k modelu nebo do databáze. Kombinuje validátory kontrolních součtů s lokálním NER modelem pro rozpoznávání pojmenovaných entit, který zvládá češtinu.
+4. Rychlý hodnotitel vrací strukturovaný JSON. Schéma chce cíl uživatele, kontrolu nástrojů a pravidel a kontrolu znalostní báze dřív, než chce verdikt.
+5. Router napsaný čistě v kódu pošle zhruba čtvrtinu chatů silnějšímu modelu. Eskaluje, když hodnotitel hlásí nízkou jistotu, když proběhla rezervace nebo zrušení, když některý nástroj vrátil chybu, když odpověď obsahuje čísla, která znalostní báze nepodporuje, když je chat dlouhý nebo když zákazník změnil názor.
+6. ROI engine spočítá částky v korunách, každý kontakt započítá v 7denním okně jednou a otevře agentuře QA tikety.
+
+Reporty chodí měsíčně, takže žádný chat nepotřebuje verdikt během sekund. Hodnocení přes noc přes batch API stojí polovinu a průměrná cena vychází zhruba na 0,015 až 0,025 Kč za konverzaci.
+
+Fine-tuning vlastních modelů se v tomto měřítku nevyplatí. Vlastní GPU infrastruktura stojí zhruba 14 000 až 76 000 Kč měsíčně ještě před prací inženýrů. Hodnocení 150 000 chatů měsíčně přes API stojí zhruba 3 000 Kč. Bod zvratu leží kolem 1 až 3 milionů konverzací měsíčně, nebo dřív u regulovaných klientů, kteří vyžadují zpracování na vlastních serverech.
+
+## 6. Výsledky na českých datech
+
+Testovali jsme na dvou druzích dat. Veřejné české datasety mají správné odpovědi, které jsme nepsali my. Slepé testovací sady jsou české chaty napsané jen podle produktové specifikace, bez čtení implementace, takže testy nemohly kopírovat kód.
+
+![Obrázek 3: Recall maskování osobních údajů s NER modelem a bez něj](/papers/chatbot-roi-measurement/figure-3-pii-recall.png)
+
+*Obrázek 3.* Recall maskování osobních údajů jen s pravidly a validátory a s přidaným lokálním českým NER modelem. Zdroj: offline evaluační report TraceProofu.
+
+Největší rozdíl udělal NER model u jmen. Na veřejné české sadě ai4privacy se 120 záznamy a 400 entitami vzrostla celková recall ze 40 % na 85,5 %. Recall křestních jmen vzrostla z 11 % na 98 % a příjmení z 5 % na 95 %. Na skutečných českých větách z korpusu CNEC 2.0 vzrostla recall osobních jmen z 0 % na 87,2 %. Cenou byla 6% míra falešně pozitivních výsledků na 50 větách bez jmen. Na 35 slepých českých chatech, psaných bez diakritiky, se skloňovanými příjmeními a s vloženým JSON z nástrojů, vzrostla recall ze 78,6 % na 100 %, tedy 112 ze 112 entit. Maskování zachovalo všech 98 obchodních údajů, jako jsou ceny, data, IČO a modely aut, a nepoškodilo žádný JSON.
+
+Hlavní zbývající slabina jsou čísla karet napsaná ve volném textu. Na veřejné sadě maskování zachytilo 1 z 32. Validátor přijímá jen čísla, která projdou kontrolním součtem Luhn, což může mezeru vysvětlovat.
+
+![Obrázek 4: Kroky založené na pravidlech na slepých českých testovacích sadách](/papers/chatbot-roi-measurement/figure-4-deterministic-checks.png)
+
+*Obrázek 4.* Bezplatné kroky založené na pravidlech na slepých českých testovacích sadách.
+
+Kroky založené na pravidlech zvládly všechny slepé případy. Brána správně zařadila všech 45 případů a nevyřadila žádného skutečného zákazníka. Parser nástrojů zpracoval všech 35 reálných formátů z n8n, Make, Zapier, OpenAI, Anthropic i surových HTTP chyb a odhalil všech 11 chyb nástrojů. Na 24 vícekolových českých konverzacích engine našel všechny 4 nové rezervace a obě předání člověku.
+
+Tyto testovací sady jsou malé a psané ručně. Plné skóre ukazuje, že pravidla odpovídají specifikaci. Neukazuje, že fungují na botech každé agentury. Další výsledek, který zveřejníme, je přesnost hodnocení vyřešení živým modelem na českých chatech.
+
+## 7. Co bychom doporučili dalšímu týmu
+
+1. Nehodnoťte vyřešení podle zdvořilého přepisu. Dejte hodnotiteli akce nástrojů, stav session a pravidla klienta.
+2. V každém strukturovaném výstupu dávejte pole se zdůvodněním před pole s verdiktem.
+3. Klasifikaci a ověření hodnoťte v samostatných voláních, abyste omezili halo efekt. Nedělte chat na mnoho dílčích cílů se stejnou váhou.
+4. Peníze držte mimo model. Ukládejte fakta, koruny počítejte v kódu a nechte agenturu upravovat předpoklady.
+5. Testy, odskoky a spam vyřaďte dřív, než cokoli započítáte. Nafukují ROI, aniž by si toho kdo všiml.
+6. Pro české provozy pod milion chatů měsíčně vyjdou komerční API s kontrolami založenými na pravidlech levněji než fine-tunované modely.

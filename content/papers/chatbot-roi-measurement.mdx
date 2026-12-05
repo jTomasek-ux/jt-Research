@@ -1,0 +1,131 @@
+---
+title: "Measuring what a chatbot is worth"
+date: "2026-12-05"
+authors: ["Jan Tomášek"]
+category: "Technology Research"
+lang: en
+translations:
+  cs: chatbot-roi-measurement-cs
+abstract: "Small chatbot agencies lose clients because the clients cannot see what the bot is worth. This paper reports what we learned building an engine that turns chat transcripts into defensible CZK figures. It covers why single-call LLM judges over-count resolved chats, how mature platforms split evaluation, and how a Czech-first pipeline performs on public and blind test data."
+---
+
+Small AI chatbot agencies sell monthly retainers, and they lose clients fast. Agencies with 1 to 10 people report about 44% annual client churn (Focus Digital 2026). The average agency client stays 12.3 months (First Page Sage). AI agencies see 5 to 8% monthly churn, and the most common reason clients give is that they do not see the value (RingReady). The wider market shows the same problem. SnapLogic found in November 2026 that 54% of companies cancelled agentic AI projects because the value was unclear, and Sinch reports that 74% of companies pulled back or limited AI in customer communication.
+
+We surveyed the 39 chatbot agencies in Czechia. Three send their clients any reporting. None report value in Czech crowns.
+
+This paper describes what we learned while building TraceProof, an engine that reads a chatbot's conversations and produces two monthly numbers a business owner understands: time saved, and revenue earned through the bot. The hard part is producing those numbers without inflating them.
+
+## 1. AI answers facts, code computes money
+
+The language model never decides what a chat was worth. It answers narrow factual questions about one conversation:
+
+- Was this a real customer, or a bounce, spam or an agency test?
+- Which topics did the customer ask about, and which did the bot solve?
+- Did a human take over?
+- Did the knowledge base the bot retrieved support its answer?
+- Did a booking go through, according to the booking tool's output rather than the bot's own words?
+
+Code then computes crowns from settings the agency can see and edit: minutes saved per topic, hourly cost, average booking value and show-up rate. For a dental clinic, one new booking might be worth 1,500 Kč × 85% = 1,275 Kč. When the agency changes an assumption, the whole month recomputes without calling the model again.
+
+Five rules keep the numbers honest:
+
+- A chat handed to a human saves 0 Kč, because the human did the work.
+- A partly solved topic earns 0 minutes.
+- Only a successful new booking counts as revenue. Reschedules and cancellations save time and earn nothing.
+- If the bot says "Booked!" while the calendar API returned an error, the chat earns nothing. Claims without tool proof appear on a separate line.
+- One person who books across two chats counts once. The engine matches people by a salted hash of their phone number or email, so it never stores the raw contact.
+
+## 2. Why the first judge over-counted success
+
+The first experiment asked a cheap, fast model one question: was this conversation resolved? The model was Gemini Flash-Lite with no reasoning tokens. The test set was 50 retail conversations from tau-bench, where the true outcome of every chat is known.
+
+![Figure 1: Precision and cost per chat for two resolution judges](/papers/chatbot-roi-measurement/figure-1-judge-variants.png)
+
+*Figure 1.* Precision on chats the judge marked resolved, and cost per chat, for a single-call judge and for DeepEval's conversation-completeness metric. DeepEval completed 27 of the 50 chats.
+
+The single call reached 66% raw accuracy and 61.1% precision. It marked 14 failed chats as resolved, at 0.009 Kč per chat. Giving the same call the raw tool logs as well did not help. Accuracy fell to 64%, with 15 false positives, and the cost doubled to about 0.02 Kč. DeepEval reached 70.8% precision but made 10.07 model calls per chat. Each chat used 13,198 input tokens, took 52 seconds and cost 0.114 Kč, about 12.7 times the single call. It still marked 7 failed chats as resolved.
+
+An audit of the false positives found three causes.
+
+### The verdict came before the reasoning
+
+The output schema listed the `outcome` field before the `reason` field. With no reasoning budget, the model picked "resolved" within its first few tokens and then wrote a reason to fit. Tam et al. (arXiv:2408.02442) document this failure. When the answer field comes before the reasoning field in JSON mode, chain-of-thought collapses into a zero-shot guess.
+
+### Polite closings hid wrong actions
+
+Wrong database actions caused 13 of the 14 false positives. In one chat the customer asked to return the more expensive of two tablets. The bot returned the cheaper one and refunded to the wrong payment method. The customer replied "Thanks!" A judge that reads only the transcript cannot catch this.
+
+Two recent studies show the problem is structural. On tau2-bench, five frontier judges reached an AUROC of at most 0.65 on silent failures. When asked to tell false success from honest failure, their scores were anti-correlated with the truth, at 0.18 to 0.30 (arXiv:2606.09863). An audit of tau-bench runs marked successful found that 27% to 78% broke a procedure or policy along the way (arXiv:2603.03116).
+
+### Equal-weight sub-goals broke the score
+
+DeepEval splits each chat into 6 to 14 user intentions, including trivial ones such as "provide zip code" and "thank the assistant". It then sends the full transcript once per intention. In one chat the bot failed the customer's real goal but authenticated, searched orders and said goodbye correctly. It scored 5 of 6, or 0.83, which is above the 0.8 pass threshold. In another chat the customer changed their mind halfway through, and DeepEval penalized the bot for not fulfilling the request the customer had dropped.
+
+## 3. One call or many
+
+Neither one overloaded prompt nor dozens of calls works. The evidence points to a small number of focused calls.
+
+![Figure 2: Three published results on judge design](/papers/chatbot-roi-measurement/figure-2-research-evidence.png)
+
+*Figure 2.* Three published results. Halo effect and calibration from Sunkavalli (arXiv:2608.29517, 110,571 scoring events, 12 judges). Decomposition from Composo AI (arXiv:2604.13717, about 1,740 evaluations).
+
+When one call grades several dimensions, a halo effect appears, with correlations of 0.15 to 0.49 between dimensions. A friendly tone raises the resolution score and the grounding score together. Grading each dimension in a separate call cut the median residual halo from 0.31 to 0.16. The same study found that 30 to 100 human-labeled calibration examples cut the false-fail rate from 56% to 10%. Repeating the same call two or three times only made the bias sharper.
+
+Splitting the criteria also matters more than model size. Decomposed criteria on a mid-tier model reached 85.8% accuracy. One monolithic call to a frontier model reached 71.7%. The decomposed setup cost 1.3 times as much.
+
+Production platforms already split their evaluation:
+
+- Nebuly runs seven fine-tuned models on its own GPUs, according to its public Helm charts. They include an 8B PII-removal model, a 7B interaction analyzer, a multi-label classifier, an embedding model, a model-tier predictor, and two models that split a long chat into separate tasks. Nebuly reports that its 8B PII model matches a frontier API on recall, at 0.974, for 8 to 20 times less money, and no data leaves the customer's servers.
+- Intercom Fin scores six separate reasons before it assigns a 1 to 5 CX score. It computes automation rate with plain rules and groups topics in a separate daily batch.
+- Ada sorts chats into resolved, not resolved, and excluded. Excluded covers spam, greetings and tests. Ada gives its classifier the session variables and tool outputs, and it dropped CSAT surveys from resolution grading.
+- AgencyAnalytics calls commercial LLM APIs and fine-tunes nothing. Every figure its AI quotes comes from pre-aggregated warehouse data, and the interface links each claim to its source.
+
+## 4. The gap between the two closest products
+
+AgencyAnalytics and Nebuly each cover half the problem. AgencyAnalytics has the agency workflow. It sends white-label monthly reports, holds scheduled reports for staff approval, keeps per-client tone instructions for AI summaries, and shows whether each data sync is healthy. It does not analyze conversations. Nebuly analyzes conversations and has an ROI model with editable assumptions. It has no white-label reporting for agencies.
+
+Nebuly's public playground shows a further gap. Its ROI calculator, time saved times net hourly cost minus AI cost, exists only for internal employee assistants. All six customer-facing demo projects show experience metrics only. Nebuly's marketing mentions "revenue influenced", but the product has no revenue attribution for customer-facing chatbots.
+
+## 5. The pipeline we built
+
+The pipeline runs free rule-based stages wherever it can and calls a model only where judgment is needed.
+
+1. A normalizer accepts turn-by-turn webhooks from n8n, Make, Zapier or custom code. It closes a session after 15 minutes without a new message and maps each tool name once into a small set of action types.
+2. A gate drops empty chats, bounces, vague openers, spam and agency tests. It costs nothing and keeps junk out of the ROI totals.
+3. A PII masker removes phone numbers, emails, Czech birth numbers, IBANs, card numbers and names before any text reaches a model or the database. It combines checksum validators with a local Czech-capable named-entity recognition (NER) model.
+4. A fast grader returns structured JSON. The schema asks for the user's goal, a tool-and-policy check and a knowledge-base check before it asks for the verdict.
+5. A router written in plain code sends about a quarter of chats to a stronger model. It escalates when the grader reports low confidence, when a booking or cancellation ran, when any tool returned an error, when an answer contains numbers the knowledge base does not support, when the chat is long, or when the customer changed their mind.
+6. An ROI engine computes the crown figures, counts each contact once within a 7-day window, and opens QA tickets for the agency.
+
+Reports go out monthly, so no chat needs a verdict within seconds. Grading overnight through batch APIs halves the price and puts the blended cost at about 0.015 to 0.025 Kč per conversation.
+
+Fine-tuning our own models does not pay off at this scale. A self-hosted GPU setup costs roughly 14,000 to 76,000 Kč a month before engineering time. API grading for 150,000 chats a month costs about 3,000 Kč. The break-even sits around 1 to 3 million conversations a month, or earlier for regulated clients who require on-premise processing.
+
+## 6. Results on Czech data
+
+We tested on two kinds of data. Public Czech datasets have ground truth that we did not write. Blind fixtures are Czech chats written only from the product specification, by someone who never read the implementation, so the tests could not mirror the code.
+
+![Figure 3: Czech PII masking recall with and without the NER model](/papers/chatbot-roi-measurement/figure-3-pii-recall.png)
+
+*Figure 3.* Recall of the PII masker with rules and validators only, and with the local Czech NER model added. Source: TraceProof offline evaluation report.
+
+The NER model made the largest difference on names. On the public ai4privacy Czech set, with 120 records and 400 entities, overall recall rose from 40% to 85.5%. Given-name recall rose from 11% to 98% and surname recall from 5% to 95%. On real Czech sentences from the CNEC 2.0 corpus, person-name recall rose from 0% to 87.2%. The cost was a 6% false-positive rate on 50 sentences that contain no names. On 35 blind Czech chats, written with missing diacritics, inflected surnames and embedded tool JSON, recall rose from 78.6% to 100%, or 112 of 112 entities. The masker kept all 98 business facts intact, such as prices, dates, company IDs and car models, and corrupted none of the JSON payloads.
+
+The main weakness left is card numbers written inside free text. The masker caught 1 of 32 in the public set. The validator accepts only numbers that pass the Luhn checksum, which may explain the gap.
+
+![Figure 4: Rule-based stages on blind Czech test sets](/papers/chatbot-roi-measurement/figure-4-deterministic-checks.png)
+
+*Figure 4.* The free rule-based stages on blind Czech test sets.
+
+The rule-based stages got every blind case right. The gate classified all 45 cases correctly and dropped no real customer. The tool parser handled all 35 real payload formats from n8n, Make, Zapier, OpenAI, Anthropic and raw HTTP errors, and it detected all 11 tool errors. On 24 multi-turn Czech conversations, the engine found all 4 new bookings and both human handoffs.
+
+These test sets are small and hand-written. A perfect score shows that the rules match the specification. It does not show that they generalize to every agency's bots. The next result to publish is the live model-graded resolution accuracy on Czech chats.
+
+## 7. What we would tell another team
+
+1. Do not grade resolution from a polite transcript. Give the judge the tool actions, the session state and the client's policies.
+2. Put reasoning fields before verdict fields in any structured output.
+3. Grade classification and verification in separate calls to cut the halo effect. Do not split a chat into many sub-goals of equal weight.
+4. Keep money out of the model. Store facts, compute crowns in code, and let the agency edit the assumptions.
+5. Drop tests, bounces and spam before counting anything. They inflate ROI without anyone noticing.
+6. For Czech workloads below a million chats a month, commercial APIs plus rule-based checks cost less than fine-tuned models.
